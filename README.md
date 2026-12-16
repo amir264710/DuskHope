@@ -9,7 +9,7 @@ Low-latency voice (and later video) chat in Rust. Think TeamSpeak, built for per
 | `crates/protocol` | wire formats: control frames (postcard), AEAD-encrypted UDP voice packets |
 | `crates/server` | tokio server: SFU-style voice relay (no decode/mix), channels, chat, file transfer |
 | `crates/client-core` | UI-free engine: cpal audio, Opus, jitter buffer, stereo mixer (3D hook), networking |
-| `crates/client-app` | Windows + Ubuntu egui desktop client |
+| `crates/client-app` | Windows + Linux egui desktop client |
 
 ## Run
 
@@ -22,8 +22,8 @@ docker compose up -d --build        # host networking, port 7878 tcp+udp
 Open TCP and UDP 7878 in the firewall. Without Docker: `cargo run --release -p duskhope-server` (Linux).
 The server runs one UDP socket per CPU core (`SO_REUSEPORT`).
 
-**Client (Windows and Ubuntu):** download the artifact from CI, or `cargo run --release -p duskhope-client-app`
-(Ubuntu needs `libasound2-dev cmake libxkbcommon-dev libwayland-dev libgtk-3-dev`). Connect to `host:7878`.
+**Client (Windows and Linux):** download the artifact from CI, or `cargo run --release -p duskhope-client-app`
+(build deps: ALSA, cmake, xkbcommon, wayland, GTK3 dev packages — e.g. Debian/Ubuntu `libasound2-dev cmake libxkbcommon-dev libwayland-dev libgtk-3-dev`, Fedora `alsa-lib-devel cmake libxkbcommon-devel wayland-devel gtk3-devel`, Arch `alsa-lib cmake libxkbcommon wayland gtk3`). Connect to `host:7878`.
 Push-to-talk: hold `` ` `` in the client window.
 
 ## Design notes
