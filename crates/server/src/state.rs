@@ -1,0 +1,181 @@
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use duskhope_protocol::{
+    voice::VoiceCipher, ChannelId, ChannelInfo, FileId, FileInfo, ServerMsg, UserId, UserInfo,
+};
+use parking_lot::RwLock;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub struct Session {
+    pub id: UserId,
+    pub name: String,
+    pub channel: AtomicU32,
+    pub cipher: VoiceCipher,
+    pub file_token: [u8; 16],
+    pub tx: UnboundedSender<ServerMsg>,
+    /// UDP address, learned from the first authenticated voice packet.
+    pub udp_addr: RwLock<Option<SocketAddr>>,
+    /// Highest client packet seq seen (replay protection).
+    pub last_seq: AtomicU64,
+    /// Outgoing packet counter (AEAD nonce).
+    pub out_seq: AtomicU64,
+}
+
+#[derive(Default)]
+struct Tables {
+    sessions: HashMap<UserId, Arc<Session>>,
+    /// Members per channel, kept separately so the voice hot path only touches one channel.
+    members: HashMap<ChannelId, Vec<Arc<Session>>>,
+}
+
+pub struct State {
+    tables: RwLock<Tables>,
+    pub channels: Vec<ChannelInfo>,
+    files: RwLock<HashMap<FileId, FileInfo>>,
+    next_user: AtomicU32,
+    next_file: AtomicU64,
+    pub files_dir: PathBuf,
+    pub max_file_bytes: u64,
+}
+
+impl State {
+    pub fn new(files_dir: PathBuf, max_file_bytes: u64) -> Self {
+        let channels = ["Lobby", "General", "Gaming", "Music", "AFK"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ChannelInfo { id: i as u32, name: n.to_string() })
+            .collect();
+        Self {
+            tables: RwLock::default(),
+            channels,
+            files: RwLock::default(),
+            next_user: AtomicU32::new(1),
+            next_file: AtomicU64::new(1),
+            files_dir,
+            max_file_bytes,
+        }
+    }
+
+    pub fn add_session(&self, name: String, tx: UnboundedSender<ServerMsg>) -> Arc<Session> {
+        let id = self.next_user.fetch_add(1, Ordering::Relaxed);
+        let voice_key: [u8; 32] = rand::random();
+        let file_token: [u8; 16] = rand::random();
+        let s = Arc::new(Session {
+            id,
+            name,
+            channel: AtomicU32::new(0),
+            cipher: VoiceCipher::new(&voice_key),
+            file_token,
+            tx,
+            udp_addr: RwLock::new(None),
+            last_seq: AtomicU64::new(0),
+            out_seq: AtomicU64::new(0),
+        });
+
+        let mut t = self.tables.write();
+        let users: Vec<UserInfo> = t.sessions.values().map(|u| user_info(u)).collect();
+        let info = user_info(&s);
+        for u in t.sessions.values() {
+            let _ = u.tx.send(ServerMsg::UserJoined(info.clone()));
+        }
+        t.sessions.insert(id, s.clone());
+        t.members.entry(0).or_default().push(s.clone());
+        let files = self.files.read().values().cloned().collect();
+        let _ = s.tx.send(ServerMsg::Welcome {
+            user: id,
+            voice_key,
+            file_token,
+            channels: self.channels.clone(),
+            users,
+            files,
+        });
+        s
+    }
+
+    pub fn remove_session(&self, s: &Arc<Session>) {
+        let mut t = self.tables.write();
+        t.sessions.remove(&s.id);
+        let ch = s.channel.load(Ordering::Relaxed);
+        if let Some(m) = t.members.get_mut(&ch) {
+            m.retain(|u| u.id != s.id);
+        }
+        for u in t.sessions.values() {
+            let _ = u.tx.send(ServerMsg::UserLeft(s.id));
+        }
+    }
+
+    pub fn move_user(&self, s: &Arc<Session>, to: ChannelId) {
+        if !self.channels.iter().any(|c| c.id == to) {
+            return;
+        }
+        let mut t = self.tables.write();
+        let from = s.channel.swap(to, Ordering::Relaxed);
+        if from == to {
+            return;
+        }
+        if let Some(m) = t.members.get_mut(&from) {
+            m.retain(|u| u.id != s.id);
+        }
+        t.members.entry(to).or_default().push(s.clone());
+        for u in t.sessions.values() {
+            let _ = u.tx.send(ServerMsg::UserMoved { user: s.id, channel: to });
+        }
+    }
+
+    pub fn chat(&self, s: &Arc<Session>, text: String) {
+        let channel = s.channel.load(Ordering::Relaxed);
+        let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let t = self.tables.read();
+        for u in t.members.get(&channel).into_iter().flatten() {
+            let _ = u.tx.send(ServerMsg::Chat { from: s.id, channel, text: text.clone(), ts_ms });
+        }
+    }
+
+    pub fn session_by_id(&self, id: UserId) -> Option<Arc<Session>> {
+        self.tables.read().sessions.get(&id).cloned()
+    }
+
+    /// Hot path: run `f` for every member of `channel` except `skip`.
+    pub fn for_each_peer(&self, channel: ChannelId, skip: UserId, mut f: impl FnMut(&Arc<Session>)) {
+        let t = self.tables.read();
+        for u in t.members.get(&channel).into_iter().flatten() {
+            if u.id != skip {
+                f(u);
+            }
+        }
+    }
+
+    pub fn auth_token(&self, token: &[u8; 16]) -> Option<Arc<Session>> {
+        self.tables.read().sessions.values().find(|s| &s.file_token == token).cloned()
+    }
+
+    pub fn register_file(&self, from: &Session, name: String, size: u64) -> FileInfo {
+        let id = self.next_file.fetch_add(1, Ordering::Relaxed);
+        FileInfo { id, name, size, from: from.id, channel: from.channel.load(Ordering::Relaxed) }
+    }
+
+    pub fn publish_file(&self, info: FileInfo) {
+        self.files.write().insert(info.id, info.clone());
+        let t = self.tables.read();
+        for u in t.members.get(&info.channel).into_iter().flatten() {
+            let _ = u.tx.send(ServerMsg::FileShared(info.clone()));
+        }
+    }
+
+    pub fn file(&self, id: FileId) -> Option<FileInfo> {
+        self.files.read().get(&id).cloned()
+    }
+}
+
+fn user_info(s: &Session) -> UserInfo {
+    UserInfo { id: s.id, name: s.name.clone(), channel: s.channel.load(Ordering::Relaxed) }
+}

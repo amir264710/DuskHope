@@ -1,0 +1,143 @@
+//! DuskHope server: SFU-style voice relay (UDP) + control/chat (TCP) + file transfer (TCP).
+//!
+//! Voice never gets decoded or mixed on the server: each Opus frame is authenticated,
+//! then re-encrypted and forwarded to the other members of the sender's channel.
+
+mod files;
+mod state;
+mod voice;
+
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use clap::Parser;
+use duskhope_protocol::{
+    decode_body, encode_frame, ClientMsg, Hello, ServerMsg, MAX_CHAT_LEN, MAX_FRAME,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
+use tracing::{info, warn};
+
+use state::{Session, State};
+
+#[derive(Parser)]
+#[command(version, about = "DuskHope voice server")]
+struct Args {
+    /// Address for both TCP (control, files) and UDP (voice).
+    #[arg(long, default_value = "0.0.0.0:7878")]
+    bind: SocketAddr,
+    /// Where shared files are stored.
+    #[arg(long, default_value = "files")]
+    files_dir: PathBuf,
+    /// Max size of one shared file in MiB.
+    #[arg(long, default_value_t = 512)]
+    max_file_mib: u64,
+    /// Number of UDP receive sockets/threads (SO_REUSEPORT on Linux, 1 elsewhere).
+    #[arg(long, default_value_t = 1)]
+    voice_workers: usize,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+    ).init();
+    let args = Args::parse();
+
+    tokio::fs::create_dir_all(&args.files_dir).await?;
+    let state = Arc::new(State::new(args.files_dir.clone(), args.max_file_mib << 20));
+
+    voice::spawn(state.clone(), args.bind, args.voice_workers.max(1)).await?;
+
+    let listener = TcpListener::bind(args.bind).await?;
+    info!("listening on {} (tcp+udp)", args.bind);
+    loop {
+        let (sock, peer) = listener.accept().await?;
+        sock.set_nodelay(true).ok();
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_conn(state, sock, peer).await {
+                warn!("{peer}: {e}");
+            }
+        });
+    }
+}
+
+async fn read_frame(sock: &mut TcpStream, buf: &mut Vec<u8>) -> anyhow::Result<()> {
+    let mut len = [0u8; 4];
+    sock.read_exact(&mut len).await?;
+    let len = u32::from_le_bytes(len) as usize;
+    anyhow::ensure!(len <= MAX_FRAME, "frame too large");
+    buf.resize(len, 0);
+    sock.read_exact(buf).await?;
+    Ok(())
+}
+
+/// First frame decides what this connection is: a control session or a file transfer.
+async fn handle_conn(state: Arc<State>, mut sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
+    let mut buf = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut sock, &mut buf)).await??;
+
+    match decode_body::<Hello>(&buf)? {
+        Hello::Control { name } => control_session(state, sock, peer, name).await,
+        Hello::File(req) => files::handle(state, sock, req).await,
+    }
+}
+
+async fn control_session(
+    state: Arc<State>,
+    sock: TcpStream,
+    peer: SocketAddr,
+    name: String,
+) -> anyhow::Result<()> {
+    let name: String = name.trim().chars().take(32).collect();
+    anyhow::ensure!(!name.is_empty(), "empty name");
+
+    let (mut rd, mut wr) = sock.into_split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let session = state.add_session(name.clone(), tx.clone());
+    info!("{peer}: {name} logged in as #{}", session.id);
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let Ok(frame) = encode_frame(&msg) else { continue };
+            if wr.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut buf = Vec::new();
+    let result: anyhow::Result<()> = async {
+        loop {
+            let mut len = [0u8; 4];
+            rd.read_exact(&mut len).await?;
+            let len = u32::from_le_bytes(len) as usize;
+            anyhow::ensure!(len <= MAX_FRAME, "frame too large");
+            buf.resize(len, 0);
+            rd.read_exact(&mut buf).await?;
+            match decode_body::<ClientMsg>(&buf)? {
+                ClientMsg::Join { channel } => state.move_user(&session, channel),
+                ClientMsg::Chat { text } => {
+                    if text.len() <= MAX_CHAT_LEN && !text.trim().is_empty() {
+                        state.chat(&session, text);
+                    }
+                }
+                ClientMsg::Ping(n) => {
+                    let _ = tx.send(ServerMsg::Pong(n));
+                }
+            }
+        }
+    }
+    .await;
+
+    state.remove_session(&session);
+    info!("{peer}: {} left", session.name);
+    writer.abort();
+    result
+}
+
+#[allow(dead_code)]
+fn _assert_send(_: &Session) {}

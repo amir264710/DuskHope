@@ -1,0 +1,16 @@
+[package]
+name = "duskhope-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+cpal = "0.18.2"
+crossbeam-channel = "0.5.17"
+duskhope-protocol = { version = "0.1.0", path = "../protocol" }
+opus = "0.4.0"
+parking_lot = "0.13.0"
+serde = "1.0.230"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"

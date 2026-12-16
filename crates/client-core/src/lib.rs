@@ -1,0 +1,520 @@
+//! DuskHope client engine: no UI code, so the same core can back the Windows app now and
+//! web/mobile front-ends later.
+
+mod audio;
+mod mixer;
+
+use std::{
+    net::{SocketAddr, ToSocketAddrs, UdpSocket},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context};
+use crossbeam_channel::{Receiver, Sender};
+use duskhope_protocol::{
+    decode_body, encode_frame,
+    voice::{VoiceCipher, MAX_PACKET},
+    ClientMsg, FileReq, FileResp, Hello, ServerMsg, FRAME_SAMPLES, MAX_FRAME,
+};
+use parking_lot::Mutex;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::mpsc::{unbounded_channel, UnboundedSender},
+};
+
+pub use duskhope_protocol::{ChannelId, ChannelInfo, FileId, FileInfo, UserId, UserInfo};
+
+use mixer::Mixer;
+
+#[derive(Debug, Clone)]
+pub struct Welcome {
+    pub user: UserId,
+    pub channels: Vec<ChannelInfo>,
+    pub users: Vec<UserInfo>,
+    pub files: Vec<FileInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Transfer {
+    pub name: String,
+    pub upload: bool,
+    pub done: u64,
+    pub total: u64,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    UserJoined(UserInfo),
+    UserLeft(UserId),
+    UserMoved { user: UserId, channel: ChannelId },
+    Chat { from: UserId, channel: ChannelId, text: String, ts_ms: u64 },
+    FileShared(FileInfo),
+    Transfer(Transfer),
+    /// Control-channel round trip time.
+    Rtt(Duration),
+    ServerError(String),
+    Disconnected(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MicMode {
+    /// Always transmit.
+    Open = 0,
+    /// Voice activity detection.
+    Vad = 1,
+    /// Push to talk.
+    Ptt = 2,
+}
+
+struct Shared {
+    mode: AtomicU8,
+    ptt: AtomicBool,
+    muted: AtomicBool,
+    deafened: Arc<AtomicBool>,
+    /// f32 bits: linear RMS of the last captured frame.
+    level: AtomicU32,
+    /// f32 bits: VAD threshold (linear RMS).
+    vad_threshold: AtomicU32,
+    transmitting: AtomicBool,
+    udp_ok: AtomicBool,
+    stop: AtomicBool,
+}
+
+pub struct Client {
+    rt: tokio::runtime::Runtime,
+    ctrl: UnboundedSender<ClientMsg>,
+    shared: Arc<Shared>,
+    mixer: Arc<Mutex<Mixer>>,
+    server: SocketAddr,
+    file_token: [u8; 16],
+    pub welcome: Welcome,
+    events: Receiver<Event>,
+    // cpal streams stop when dropped; they are !Send on some platforms, so Client is too.
+    _capture: Option<cpal::Stream>,
+    _playback: Option<cpal::Stream>,
+    pub audio_errors: Vec<String>,
+}
+
+fn rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
+}
+
+impl Client {
+    /// Connect, log in and start audio. `wake` is invoked whenever an event is queued
+    /// (use it to request a UI repaint).
+    pub fn connect(
+        addr: &str,
+        name: &str,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let server = addr
+            .to_socket_addrs()
+            .or_else(|_| format!("{addr}:{}", duskhope_protocol::DEFAULT_PORT).to_socket_addrs())
+            .context("bad server address")?
+            .next()
+            .context("server address did not resolve")?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<Event>();
+        let wake = Arc::new(wake);
+
+        let (ctrl_tx, mut ctrl_rx) = unbounded_channel::<ClientMsg>();
+        let (welcome, voice_key, file_token, mut rd, mut wr) = rt.block_on(async {
+            let sock = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(server))
+                .await
+                .context("connect timed out")??;
+            sock.set_nodelay(true)?;
+            let (mut rd, mut wr) = sock.into_split();
+            wr.write_all(&encode_frame(&Hello::Control { name: name.to_string() })?).await?;
+            let msg = tokio::time::timeout(Duration::from_secs(5), read_msg::<ServerMsg>(&mut rd))
+                .await
+                .context("login timed out")??;
+            match msg {
+                ServerMsg::Welcome { user, voice_key, file_token, channels, users, files } => Ok((
+                    Welcome { user, channels, users, files },
+                    voice_key,
+                    file_token,
+                    rd,
+                    wr,
+                )),
+                ServerMsg::Error(e) => bail!("server refused login: {e}"),
+                _ => bail!("unexpected reply to login"),
+            }
+        })?;
+
+        // Control plane tasks.
+        {
+            let ev = ev_tx.clone();
+            let wake2 = wake.clone();
+            rt.spawn(async move {
+                let reason = loop {
+                    match read_msg::<ServerMsg>(&mut rd).await {
+                        Ok(m) => {
+                            let e = match m {
+                                ServerMsg::UserJoined(u) => Event::UserJoined(u),
+                                ServerMsg::UserLeft(u) => Event::UserLeft(u),
+                                ServerMsg::UserMoved { user, channel } => Event::UserMoved { user, channel },
+                                ServerMsg::Chat { from, channel, text, ts_ms } => {
+                                    Event::Chat { from, channel, text, ts_ms }
+                                }
+                                ServerMsg::FileShared(f) => Event::FileShared(f),
+                                ServerMsg::Pong(sent) => {
+                                    Event::Rtt(Duration::from_micros(now_us().saturating_sub(sent)))
+                                }
+                                ServerMsg::Error(e) => Event::ServerError(e),
+                                ServerMsg::Welcome { .. } => continue,
+                            };
+                            let _ = ev.send(e);
+                            wake2();
+                        }
+                        Err(e) => break e.to_string(),
+                    }
+                };
+                let _ = ev.send(Event::Disconnected(reason));
+                wake2();
+            });
+            let ctrl_tx2 = ctrl_tx.clone();
+            rt.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(3));
+                loop {
+                    tokio::select! {
+                        Some(m) = ctrl_rx.recv() => {
+                            let Ok(f) = encode_frame(&m) else { continue };
+                            if wr.write_all(&f).await.is_err() { break; }
+                        }
+                        _ = tick.tick() => { let _ = ctrl_tx2.send(ClientMsg::Ping(now_us())); }
+                        else => break,
+                    }
+                }
+            });
+        }
+
+        // Voice plane.
+        let shared = Arc::new(Shared {
+            mode: AtomicU8::new(MicMode::Vad as u8),
+            ptt: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            deafened: Arc::new(AtomicBool::new(false)),
+            level: AtomicU32::new(0),
+            vad_threshold: AtomicU32::new(0.015f32.to_bits()),
+            transmitting: AtomicBool::new(false),
+            udp_ok: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        let mixer = Arc::new(Mutex::new(Mixer::default()));
+        let cipher = VoiceCipher::new(&voice_key);
+
+        let udp = UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
+        udp.connect(server)?;
+        udp.set_read_timeout(Some(Duration::from_millis(250)))?;
+
+        // Receive thread: decrypt and hand to the jitter buffers.
+        {
+            let udp = udp.try_clone()?;
+            let (shared, mixer, cipher) = (shared.clone(), mixer.clone(), cipher.clone());
+            thread::Builder::new().name("voice-rx".into()).spawn(move || {
+                let mut buf = [0u8; MAX_PACKET];
+                while !shared.stop.load(Ordering::Relaxed) {
+                    let Ok(n) = udp.recv(&mut buf) else { continue };
+                    let Some((sender, seq, opus)) = cipher.open_s2c(&mut buf[..n]) else { continue };
+                    if opus.is_empty() {
+                        shared.udp_ok.store(true, Ordering::Relaxed);
+                    } else if !shared.deafened.load(Ordering::Relaxed) {
+                        mixer.lock().push(sender, seq, opus);
+                    }
+                }
+            })?;
+        }
+
+        // Encode/send thread.
+        let (frame_tx, frame_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = crossbeam_channel::bounded(16);
+        {
+            let (shared, user) = (shared.clone(), welcome.user);
+            thread::Builder::new().name("voice-tx".into()).spawn(move || {
+                encode_loop(frame_rx, udp, cipher, user, shared);
+            })?;
+        }
+
+        let mut audio_errors = Vec::new();
+        let capture = audio::start_capture(frame_tx)
+            .map_err(|e| audio_errors.push(format!("microphone: {e}")))
+            .ok();
+        let playback = audio::start_playback(mixer.clone(), shared.deafened.clone())
+            .map_err(|e| audio_errors.push(format!("speakers: {e}")))
+            .ok();
+
+        Ok(Self {
+            rt,
+            ctrl: ctrl_tx,
+            shared,
+            mixer,
+            server,
+            file_token,
+            welcome,
+            events: ev_rx,
+            _capture: capture,
+            _playback: playback,
+            audio_errors,
+        })
+    }
+
+    pub fn poll_events(&self) -> impl Iterator<Item = Event> + '_ {
+        self.events.try_iter()
+    }
+
+    pub fn join_channel(&self, channel: ChannelId) {
+        let _ = self.ctrl.send(ClientMsg::Join { channel });
+    }
+
+    pub fn send_chat(&self, text: String) {
+        let _ = self.ctrl.send(ClientMsg::Chat { text });
+    }
+
+    pub fn set_mode(&self, m: MicMode) {
+        self.shared.mode.store(m as u8, Ordering::Relaxed);
+    }
+    pub fn mode(&self) -> MicMode {
+        match self.shared.mode.load(Ordering::Relaxed) {
+            0 => MicMode::Open,
+            1 => MicMode::Vad,
+            _ => MicMode::Ptt,
+        }
+    }
+    pub fn set_ptt(&self, down: bool) {
+        self.shared.ptt.store(down, Ordering::Relaxed);
+    }
+    pub fn set_muted(&self, v: bool) {
+        self.shared.muted.store(v, Ordering::Relaxed);
+    }
+    pub fn muted(&self) -> bool {
+        self.shared.muted.load(Ordering::Relaxed)
+    }
+    pub fn set_deafened(&self, v: bool) {
+        self.shared.deafened.store(v, Ordering::Relaxed);
+    }
+    pub fn deafened(&self) -> bool {
+        self.shared.deafened.load(Ordering::Relaxed)
+    }
+    pub fn set_vad_threshold(&self, rms: f32) {
+        self.shared.vad_threshold.store(rms.to_bits(), Ordering::Relaxed);
+    }
+    pub fn vad_threshold(&self) -> f32 {
+        f32::from_bits(self.shared.vad_threshold.load(Ordering::Relaxed))
+    }
+    /// Linear RMS of the microphone (0..1) for a level meter.
+    pub fn input_level(&self) -> f32 {
+        f32::from_bits(self.shared.level.load(Ordering::Relaxed))
+    }
+    pub fn transmitting(&self) -> bool {
+        self.shared.transmitting.load(Ordering::Relaxed)
+    }
+    /// True once the server has confirmed the UDP voice path.
+    pub fn voice_connected(&self) -> bool {
+        self.shared.udp_ok.load(Ordering::Relaxed)
+    }
+    pub fn speaking(&self) -> Vec<UserId> {
+        self.mixer.lock().speaking()
+    }
+    /// Position a remote speaker: `pan` in -1..1, `gain` 0..4 (3D-audio hook).
+    pub fn set_spatial(&self, user: UserId, pan: f32, gain: f32) {
+        self.mixer.lock().set_spatial(user, pan, gain);
+    }
+
+    pub fn upload_file(&self, path: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Transfer> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (server, token) = (self.server, self.file_token);
+        self.rt.spawn(async move {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let res = upload(server, token, &path, &name, &tx, &wake).await;
+            let _ = tx.send(Transfer {
+                name,
+                upload: true,
+                done: 0,
+                total: 0,
+                finished: true,
+                error: res.err().map(|e| e.to_string()),
+            });
+            wake();
+        });
+        rx
+    }
+
+    pub fn download_file(&self, file: FileInfo, dest: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Transfer> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (server, token) = (self.server, self.file_token);
+        self.rt.spawn(async move {
+            let res = download(server, token, &file, &dest, &tx, &wake).await;
+            let _ = tx.send(Transfer {
+                name: file.name,
+                upload: false,
+                done: file.size,
+                total: file.size,
+                finished: true,
+                error: res.err().map(|e| e.to_string()),
+            });
+            wake();
+        });
+        rx
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn now_us() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+async fn read_msg<T: serde::de::DeserializeOwned>(rd: &mut (impl AsyncReadExt + Unpin)) -> anyhow::Result<T> {
+    let mut len = [0u8; 4];
+    rd.read_exact(&mut len).await?;
+    let len = u32::from_le_bytes(len) as usize;
+    anyhow::ensure!(len <= MAX_FRAME, "frame too large");
+    let mut buf = vec![0u8; len];
+    rd.read_exact(&mut buf).await?;
+    Ok(decode_body(&buf)?)
+}
+
+fn encode_loop(frames: Receiver<Vec<f32>>, udp: UdpSocket, cipher: VoiceCipher, user: UserId, sh: Arc<Shared>) {
+    let mut enc = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
+        .expect("opus encoder");
+    let _ = enc.set_bitrate(opus::Bitrate::Bits(32_000));
+    let _ = enc.set_inband_fec(true);
+    let _ = enc.set_packet_loss_perc(8);
+    let _ = enc.set_complexity(7);
+
+    let mut seq: u64 = 0;
+    let mut pkt = Vec::with_capacity(MAX_PACKET);
+    let mut opus_buf = [0u8; 400];
+    let mut hangover = 0u32;
+    let mut last_keepalive = Instant::now() - Duration::from_secs(10);
+
+    while !sh.stop.load(Ordering::Relaxed) {
+        let frame = match frames.recv_timeout(Duration::from_millis(100)) {
+            Ok(f) => f,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Vec::new(),
+            Err(_) => break,
+        };
+
+        let transmit = if frame.len() == FRAME_SAMPLES {
+            let level = rms(&frame);
+            sh.level.store(level.to_bits(), Ordering::Relaxed);
+            let open = match sh.mode.load(Ordering::Relaxed) {
+                0 => true,
+                1 => {
+                    if level > f32::from_bits(sh.vad_threshold.load(Ordering::Relaxed)) {
+                        hangover = 15; // 300 ms tail so word endings are not clipped
+                    }
+                    let on = hangover > 0;
+                    hangover = hangover.saturating_sub(1);
+                    on
+                }
+                _ => sh.ptt.load(Ordering::Relaxed),
+            };
+            open && !sh.muted.load(Ordering::Relaxed)
+        } else {
+            false
+        };
+        sh.transmitting.store(transmit, Ordering::Relaxed);
+
+        if transmit {
+            seq += 1;
+            if let Ok(n) = enc.encode_float(&frame, &mut opus_buf) {
+                // DTX-style empty packets must not be mistaken for keep-alives.
+                if n > 1 {
+                    cipher.seal_c2s(user, seq, &opus_buf[..n], &mut pkt);
+                    let _ = udp.send(&pkt);
+                }
+            }
+        } else if frame.len() == FRAME_SAMPLES {
+            seq += 1; // silent tick keeps receivers able to tell loss from silence
+        }
+
+        // Keep-alive / UDP hole punching, also the initial hello.
+        if !transmit && last_keepalive.elapsed() >= Duration::from_secs(2) {
+            seq += 1;
+            cipher.seal_c2s(user, seq, &[], &mut pkt);
+            let _ = udp.send(&pkt);
+            last_keepalive = Instant::now();
+        }
+    }
+}
+
+async fn upload(
+    server: SocketAddr,
+    token: [u8; 16],
+    path: &Path,
+    name: &str,
+    tx: &Sender<Transfer>,
+    wake: &(impl Fn() + Send + Sync),
+) -> anyhow::Result<()> {
+    let mut f = tokio::fs::File::open(path).await?;
+    let size = f.metadata().await?.len();
+    let mut s = TcpStream::connect(server).await?;
+    s.write_all(&encode_frame(&Hello::File(FileReq::Upload { token, name: name.into(), size }))?).await?;
+    match read_msg::<FileResp>(&mut s).await? {
+        FileResp::Ok { .. } => {}
+        FileResp::Err(e) => bail!(e),
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        s.write_all(&buf[..n]).await?;
+        done += n as u64;
+        let _ = tx.send(Transfer { name: name.into(), upload: true, done, total: size, finished: false, error: None });
+        wake();
+    }
+    s.flush().await?;
+    match read_msg::<FileResp>(&mut s).await? {
+        FileResp::Ok { .. } => Ok(()),
+        FileResp::Err(e) => bail!(e),
+    }
+}
+
+async fn download(
+    server: SocketAddr,
+    token: [u8; 16],
+    file: &FileInfo,
+    dest: &Path,
+    tx: &Sender<Transfer>,
+    wake: &(impl Fn() + Send + Sync),
+) -> anyhow::Result<()> {
+    let mut s = TcpStream::connect(server).await?;
+    s.write_all(&encode_frame(&Hello::File(FileReq::Download { token, id: file.id }))?).await?;
+    let size = match read_msg::<FileResp>(&mut s).await? {
+        FileResp::Ok { size } => size,
+        FileResp::Err(e) => bail!(e),
+    };
+    let mut out = tokio::fs::File::create(dest).await?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    while done < size {
+        let want = buf.len().min((size - done) as usize);
+        let n = s.read(&mut buf[..want]).await?;
+        anyhow::ensure!(n > 0, "connection closed early");
+        out.write_all(&buf[..n]).await?;
+        done += n as u64;
+        let _ = tx.send(Transfer { name: file.name.clone(), upload: false, done, total: size, finished: false, error: None });
+        wake();
+    }
+    out.flush().await?;
+    Ok(())
+}

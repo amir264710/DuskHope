@@ -1,0 +1,16 @@
+[package]
+name = "duskhope-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+duskhope-protocol = { version = "0.1.0", path = "../protocol" }
+parking_lot = "0.13.0"
+rand = "0.10.5"
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

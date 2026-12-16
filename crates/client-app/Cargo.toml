@@ -1,0 +1,13 @@
+[package]
+name = "duskhope-client-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+crossbeam-channel = "0.5.17"
+duskhope-client-core = { version = "0.1.0", path = "../client-core" }
+eframe = "0.38.1"
+rfd = "0.18.0"
+tracing-subscriber = "0.3.24"

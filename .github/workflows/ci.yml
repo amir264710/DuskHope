@@ -1,0 +1,25 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux audio deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake libxkbcommon-dev libwayland-dev libgtk-3-dev
+      - run: cargo test --workspace
+      - run: cargo build --release -p duskhope-client-app -p duskhope-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duskhope-${{ runner.os }}
+          path: |
+            target/release/duskhope-client-app*
+            target/release/duskhope-server*
+            !target/release/*.d
+            !target/release/*.pdb
