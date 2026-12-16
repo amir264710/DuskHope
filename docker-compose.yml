@@ -1,0 +1,10 @@
+services:
+  duskhope:
+    build: .
+    restart: unless-stopped
+    # Host networking skips Docker's NAT/conntrack for UDP: lowest latency and CPU.
+    network_mode: host
+    volumes:
+      - duskhope-data:/data
+volumes:
+  duskhope-data:

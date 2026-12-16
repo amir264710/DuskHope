@@ -34,8 +34,8 @@ struct Args {
     /// Max size of one shared file in MiB.
     #[arg(long, default_value_t = 512)]
     max_file_mib: u64,
-    /// Number of UDP receive sockets/threads (SO_REUSEPORT on Linux, 1 elsewhere).
-    #[arg(long, default_value_t = 1)]
+    /// UDP receive sockets (SO_REUSEPORT); 0 = one per CPU core.
+    #[arg(long, default_value_t = 0)]
     voice_workers: usize,
 }
 
@@ -49,7 +49,11 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&args.files_dir).await?;
     let state = Arc::new(State::new(args.files_dir.clone(), args.max_file_mib << 20));
 
-    voice::spawn(state.clone(), args.bind, args.voice_workers.max(1)).await?;
+    voice::spawn(state.clone(), args.bind, if args.voice_workers == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            args.voice_workers
+        }).await?;
 
     let listener = TcpListener::bind(args.bind).await?;
     info!("listening on {} (tcp+udp)", args.bind);
