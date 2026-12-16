@@ -69,7 +69,7 @@ struct Cl {
 
 fn login(port: u16, name: &str) -> Cl {
     let mut tcp = tls_connect(port);
-    tcp.write_all(&encode_frame(&Hello::Control { name: name.into() }).unwrap()).unwrap();
+    tcp.write_all(&encode_frame(&Hello::Control { name: name.into(), password: String::new() }).unwrap()).unwrap();
     let ServerMsg::Welcome { user, voice_key, .. } = read_msg(&mut tcp) else { panic!("no welcome") };
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.connect(("127.0.0.1", port)).unwrap();
@@ -158,9 +158,31 @@ fn plaintext_connection_is_rejected() {
     std::thread::sleep(Duration::from_millis(500));
     let mut raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
     raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    raw.write_all(&encode_frame(&Hello::Control { name: "eve".into() }).unwrap()).unwrap();
+    raw.write_all(&encode_frame(&Hello::Control { name: "eve".into(), password: String::new() }).unwrap()).unwrap();
     let mut buf = [0u8; 64];
     // Server must not answer with a Welcome: it closes (or sends a TLS alert).
     let n = raw.read(&mut buf).unwrap_or(0);
     assert!(n == 0 || buf[0] == 0x15, "plaintext login must not be served");
+}
+
+#[test]
+fn server_password() {
+    let port = 47_881;
+    let dir = std::env::temp_dir().join("duskhope-e2e-files3");
+    let _g = Guard(
+        Command::new(env!("CARGO_BIN_EXE_duskhope-server"))
+            .args(["--bind", &format!("127.0.0.1:{port}"), "--files-dir", dir.to_str().unwrap(), "--tls-dir", dir.join("tls").to_str().unwrap(), "--password", "hunter2"])
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+
+    let attempt = |pw: &str| {
+        let mut tcp = tls_connect(port);
+        tcp.write_all(&encode_frame(&Hello::Control { name: "x".into(), password: pw.into() }).unwrap()).unwrap();
+        read_msg(&mut tcp)
+    };
+    assert!(matches!(attempt("wrong"), ServerMsg::Error(_)));
+    assert!(matches!(attempt(""), ServerMsg::Error(_)));
+    assert!(matches!(attempt("hunter2"), ServerMsg::Welcome { .. }));
 }

@@ -45,10 +45,11 @@ pub struct State {
     next_file: AtomicU64,
     pub files_dir: PathBuf,
     pub max_file_bytes: u64,
+    pub password: Option<String>,
 }
 
 impl State {
-    pub fn new(files_dir: PathBuf, max_file_bytes: u64) -> Self {
+    pub fn new(files_dir: PathBuf, max_file_bytes: u64, password: Option<String>) -> Self {
         let channels = ["Lobby", "General", "Gaming", "Music", "AFK"]
             .iter()
             .enumerate()
@@ -62,6 +63,7 @@ impl State {
             next_file: AtomicU64::new(1),
             files_dir,
             max_file_bytes,
+            password,
         }
     }
 

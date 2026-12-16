@@ -50,6 +50,9 @@ struct Args {
     /// Extra DNS names / IPs for the self-signed certificate.
     #[arg(long)]
     tls_name: Vec<String>,
+    /// Require this password to log in (also read from DUSKHOPE_PASSWORD).
+    #[arg(long, env = "DUSKHOPE_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
     /// UDP receive sockets (SO_REUSEPORT); 0 = one per CPU core.
     #[arg(long, default_value_t = 0)]
     voice_workers: usize,
@@ -64,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::fs::create_dir_all(&args.files_dir).await?;
     let acceptor = tls::acceptor(args.tls_cert.as_deref(), args.tls_key.as_deref(), &args.tls_dir, &args.tls_name)?;
-    let state = Arc::new(State::new(args.files_dir.clone(), args.max_file_mib << 20));
+    let state = Arc::new(State::new(args.files_dir.clone(), args.max_file_mib << 20, args.password.clone()));
 
     voice::spawn(state.clone(), args.bind, if args.voice_workers == 0 {
             std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -91,6 +94,15 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Constant-time comparison so password checks don't leak length-of-match timing.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut d = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        d |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    d == 0
+}
+
 async fn read_frame(sock: &mut Conn, buf: &mut Vec<u8>) -> anyhow::Result<()> {
     let mut len = [0u8; 4];
     sock.read_exact(&mut len).await?;
@@ -108,7 +120,16 @@ async fn handle_conn(state: Arc<State>, acceptor: TlsAcceptor, tcp: TcpStream, p
     tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut sock, &mut buf)).await??;
 
     match decode_body::<Hello>(&buf)? {
-        Hello::Control { name } => control_session(state, sock, peer, name).await,
+        Hello::Control { name, password } => {
+            if let Some(want) = &state.password {
+                if !ct_eq(want.as_bytes(), password.as_bytes()) {
+                    let _ = sock.write_all(&encode_frame(&ServerMsg::Error("wrong password".into()))?).await;
+                    let _ = sock.shutdown().await;
+                    anyhow::bail!("wrong password");
+                }
+            }
+            control_session(state, sock, peer, name).await
+        }
         Hello::File(req) => files::handle(state, sock, req).await,
     }
 }

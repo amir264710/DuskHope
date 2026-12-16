@@ -105,10 +105,7 @@ pub struct Client {
     file_token: [u8; 16],
     pub welcome: Welcome,
     events: Receiver<Event>,
-    // cpal streams stop when dropped; they are !Send on some platforms, so Client is too.
-    _capture: Option<cpal::Stream>,
-    _playback: Option<cpal::Stream>,
-    pub audio_errors: Vec<String>,
+    audio_errors: Arc<Mutex<Vec<String>>>,
 }
 
 fn rms(frame: &[f32]) -> f32 {
@@ -121,6 +118,7 @@ impl Client {
     pub fn connect(
         addr: &str,
         name: &str,
+        password: &str,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         let server = addr
@@ -149,7 +147,7 @@ impl Client {
                 .context("TLS handshake timed out")?
                 .map_err(|e| anyhow::anyhow!("TLS: {e}"))?;
             let (mut rd, mut wr) = tokio::io::split(sock);
-            wr.write_all(&encode_frame(&Hello::Control { name: name.to_string() })?).await?;
+            wr.write_all(&encode_frame(&Hello::Control { name: name.to_string(), password: password.to_string() })?).await?;
             let msg = tokio::time::timeout(Duration::from_secs(5), read_msg::<ServerMsg>(&mut rd))
                 .await
                 .context("login timed out")??;
@@ -259,13 +257,23 @@ impl Client {
             })?;
         }
 
-        let mut audio_errors = Vec::new();
-        let capture = audio::start_capture(frame_tx)
-            .map_err(|e| audio_errors.push(format!("microphone: {e}")))
-            .ok();
-        let playback = audio::start_playback(mixer.clone(), shared.deafened.clone())
-            .map_err(|e| audio_errors.push(format!("speakers: {e}")))
-            .ok();
+        // Audio devices are opened on their own thread, which also owns the (non-Send)
+        // cpal streams. A slow device or a permission prompt can never block the UI.
+        let audio_errors = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (errs, mixer, shared) = (audio_errors.clone(), mixer.clone(), shared.clone());
+            thread::Builder::new().name("audio-init".into()).spawn(move || {
+                let _capture = audio::start_capture(frame_tx)
+                    .map_err(|e| errs.lock().push(format!("microphone: {e}")))
+                    .ok();
+                let _playback = audio::start_playback(mixer, shared.deafened.clone())
+                    .map_err(|e| errs.lock().push(format!("speakers: {e}")))
+                    .ok();
+                while !shared.stop.load(Ordering::Relaxed) {
+                    thread::park_timeout(Duration::from_millis(250));
+                }
+            })?;
+        }
 
         let tls_trust = trust.lock().clone();
         Ok(Self {
@@ -280,10 +288,13 @@ impl Client {
             file_token,
             welcome,
             events: ev_rx,
-            _capture: capture,
-            _playback: playback,
             audio_errors,
         })
+    }
+
+    /// Problems opening the microphone or speakers (filled in asynchronously).
+    pub fn audio_errors(&self) -> Vec<String> {
+        self.audio_errors.lock().clone()
     }
 
     pub fn poll_events(&self) -> impl Iterator<Item = Event> + '_ {

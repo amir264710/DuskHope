@@ -7,7 +7,11 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
 duskhope-client-core = { version = "0.1.0", path = "../client-core" }
 eframe = "0.38.1"
+keyring = { version = "4.2.0", features = ["v1"] }
 rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tracing-subscriber = "0.3.24"

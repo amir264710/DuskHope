@@ -26,6 +26,12 @@ The server runs one UDP socket per CPU core (`SO_REUSEPORT`).
 (build deps: ALSA, cmake, xkbcommon, wayland, GTK3 dev packages — e.g. Debian/Ubuntu `libasound2-dev cmake libxkbcommon-dev libwayland-dev libgtk-3-dev`, Fedora `alsa-lib-devel cmake libxkbcommon-devel wayland-devel gtk3-devel`, Arch `alsa-lib cmake libxkbcommon wayland gtk3`). Connect to `host:7878`.
 Push-to-talk: hold `` ` `` in the client window.
 
+## Server password
+
+Set `DUSKHOPE_PASSWORD` (or `--password`) to require a password at login, e.g. in `docker-compose.yml`:
+`environment: [DUSKHOPE_PASSWORD=your-secret]`. Clients save the password in the OS keychain
+(Keychain / Credential Manager / Secret Service), never in a plain file.
+
 ## TLS
 
 Control and file connections run over TLS 1.2/1.3 (rustls); the per-session voice key is delivered inside it.

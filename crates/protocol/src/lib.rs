@@ -44,7 +44,7 @@ pub struct FileInfo {
 /// First frame on every TCP connection: says what the connection is for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Hello {
-    Control { name: String },
+    Control { name: String, password: String },
     File(FileReq),
 }
 
