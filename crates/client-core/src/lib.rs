@@ -3,6 +3,9 @@
 
 mod audio;
 mod mixer;
+mod tls;
+
+pub use tls::TlsTrust;
 
 use std::{
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
@@ -96,6 +99,9 @@ pub struct Client {
     shared: Arc<Shared>,
     mixer: Arc<Mutex<Mixer>>,
     server: SocketAddr,
+    connector: tokio_rustls::TlsConnector,
+    server_name: rustls::pki_types::ServerName<'static>,
+    pub tls_trust: TlsTrust,
     file_token: [u8; 16],
     pub welcome: Welcome,
     events: Receiver<Event>,
@@ -124,6 +130,10 @@ impl Client {
             .next()
             .context("server address did not resolve")?;
 
+        let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h).trim_matches(['[', ']']).to_string();
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone()).context("bad host name")?;
+        let (connector, trust) = tls::connector(&server.to_string(), tls::known_hosts_path())?;
+
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<Event>();
         let wake = Arc::new(wake);
@@ -134,7 +144,11 @@ impl Client {
                 .await
                 .context("connect timed out")??;
             sock.set_nodelay(true)?;
-            let (mut rd, mut wr) = sock.into_split();
+            let sock = tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name.clone(), sock))
+                .await
+                .context("TLS handshake timed out")?
+                .map_err(|e| anyhow::anyhow!("TLS: {e}"))?;
+            let (mut rd, mut wr) = tokio::io::split(sock);
             wr.write_all(&encode_frame(&Hello::Control { name: name.to_string() })?).await?;
             let msg = tokio::time::timeout(Duration::from_secs(5), read_msg::<ServerMsg>(&mut rd))
                 .await
@@ -253,12 +267,16 @@ impl Client {
             .map_err(|e| audio_errors.push(format!("speakers: {e}")))
             .ok();
 
+        let tls_trust = trust.lock().clone();
         Ok(Self {
             rt,
             ctrl: ctrl_tx,
             shared,
             mixer,
             server,
+            connector,
+            server_name,
+            tls_trust,
             file_token,
             welcome,
             events: ev_rx,
@@ -333,9 +351,10 @@ impl Client {
     pub fn upload_file(&self, path: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Transfer> {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (server, token) = (self.server, self.file_token);
+        let (conn, sn) = (self.connector.clone(), self.server_name.clone());
         self.rt.spawn(async move {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let res = upload(server, token, &path, &name, &tx, &wake).await;
+            let res = upload(server, (&conn, sn), token, &path, &name, &tx, &wake).await;
             let _ = tx.send(Transfer {
                 name,
                 upload: true,
@@ -352,8 +371,9 @@ impl Client {
     pub fn download_file(&self, file: FileInfo, dest: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Transfer> {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (server, token) = (self.server, self.file_token);
+        let (conn, sn) = (self.connector.clone(), self.server_name.clone());
         self.rt.spawn(async move {
-            let res = download(server, token, &file, &dest, &tx, &wake).await;
+            let res = download(server, (&conn, sn), token, &file, &dest, &tx, &wake).await;
             let _ = tx.send(Transfer {
                 name: file.name,
                 upload: false,
@@ -456,6 +476,7 @@ fn encode_loop(frames: Receiver<Vec<f32>>, udp: UdpSocket, cipher: VoiceCipher, 
 
 async fn upload(
     server: SocketAddr,
+    tls: (&tokio_rustls::TlsConnector, rustls::pki_types::ServerName<'static>),
     token: [u8; 16],
     path: &Path,
     name: &str,
@@ -464,7 +485,7 @@ async fn upload(
 ) -> anyhow::Result<()> {
     let mut f = tokio::fs::File::open(path).await?;
     let size = f.metadata().await?.len();
-    let mut s = TcpStream::connect(server).await?;
+    let mut s = tls.0.connect(tls.1, TcpStream::connect(server).await?).await?;
     s.write_all(&encode_frame(&Hello::File(FileReq::Upload { token, name: name.into(), size }))?).await?;
     match read_msg::<FileResp>(&mut s).await? {
         FileResp::Ok { .. } => {}
@@ -491,13 +512,14 @@ async fn upload(
 
 async fn download(
     server: SocketAddr,
+    tls: (&tokio_rustls::TlsConnector, rustls::pki_types::ServerName<'static>),
     token: [u8; 16],
     file: &FileInfo,
     dest: &Path,
     tx: &Sender<Transfer>,
     wake: &(impl Fn() + Send + Sync),
 ) -> anyhow::Result<()> {
-    let mut s = TcpStream::connect(server).await?;
+    let mut s = tls.0.connect(tls.1, TcpStream::connect(server).await?).await?;
     s.write_all(&encode_frame(&Hello::File(FileReq::Download { token, id: file.id }))?).await?;
     let size = match read_msg::<FileResp>(&mut s).await? {
         FileResp::Ok { size } => size,

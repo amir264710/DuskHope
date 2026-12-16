@@ -5,6 +5,7 @@
 
 mod files;
 mod state;
+mod tls;
 mod voice;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -18,9 +19,12 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
+use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 use state::{Session, State};
+
+pub type Conn = tokio_rustls::server::TlsStream<TcpStream>;
 
 #[derive(Parser)]
 #[command(version, about = "DuskHope voice server")]
@@ -34,6 +38,18 @@ struct Args {
     /// Max size of one shared file in MiB.
     #[arg(long, default_value_t = 512)]
     max_file_mib: u64,
+    /// PEM certificate chain (e.g. Let's Encrypt). Omit to use a self-signed certificate.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key matching --tls-cert.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// Where the self-signed certificate is stored/generated.
+    #[arg(long, default_value = "tls")]
+    tls_dir: PathBuf,
+    /// Extra DNS names / IPs for the self-signed certificate.
+    #[arg(long)]
+    tls_name: Vec<String>,
     /// UDP receive sockets (SO_REUSEPORT); 0 = one per CPU core.
     #[arg(long, default_value_t = 0)]
     voice_workers: usize,
@@ -47,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     tokio::fs::create_dir_all(&args.files_dir).await?;
+    let acceptor = tls::acceptor(args.tls_cert.as_deref(), args.tls_key.as_deref(), &args.tls_dir, &args.tls_name)?;
     let state = Arc::new(State::new(args.files_dir.clone(), args.max_file_mib << 20));
 
     voice::spawn(state.clone(), args.bind, if args.voice_workers == 0 {
@@ -61,15 +78,20 @@ async fn main() -> anyhow::Result<()> {
         let (sock, peer) = listener.accept().await?;
         sock.set_nodelay(true).ok();
         let state = state.clone();
+        let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(state, sock, peer).await {
-                warn!("{peer}: {e}");
+            if let Err(e) = handle_conn(state, acceptor, sock, peer).await {
+                if e.to_string().contains("close_notify") {
+                    tracing::debug!("{peer}: {e}");
+                } else {
+                    warn!("{peer}: {e}");
+                }
             }
         });
     }
 }
 
-async fn read_frame(sock: &mut TcpStream, buf: &mut Vec<u8>) -> anyhow::Result<()> {
+async fn read_frame(sock: &mut Conn, buf: &mut Vec<u8>) -> anyhow::Result<()> {
     let mut len = [0u8; 4];
     sock.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -80,7 +102,8 @@ async fn read_frame(sock: &mut TcpStream, buf: &mut Vec<u8>) -> anyhow::Result<(
 }
 
 /// First frame decides what this connection is: a control session or a file transfer.
-async fn handle_conn(state: Arc<State>, mut sock: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
+async fn handle_conn(state: Arc<State>, acceptor: TlsAcceptor, tcp: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
+    let mut sock = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(tcp)).await??;
     let mut buf = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut sock, &mut buf)).await??;
 
@@ -92,14 +115,14 @@ async fn handle_conn(state: Arc<State>, mut sock: TcpStream, peer: SocketAddr) -
 
 async fn control_session(
     state: Arc<State>,
-    sock: TcpStream,
+    sock: Conn,
     peer: SocketAddr,
     name: String,
 ) -> anyhow::Result<()> {
     let name: String = name.trim().chars().take(32).collect();
     anyhow::ensure!(!name.is_empty(), "empty name");
 
-    let (mut rd, mut wr) = sock.into_split();
+    let (mut rd, mut wr) = tokio::io::split(sock);
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     let session = state.add_session(name.clone(), tx.clone());
     info!("{peer}: {name} logged in as #{}", session.id);

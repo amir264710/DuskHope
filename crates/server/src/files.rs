@@ -4,13 +4,12 @@ use duskhope_protocol::{encode_frame, FileReq, FileResp};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
 };
 use tracing::info;
 
-use crate::state::State;
+use crate::{state::State, Conn};
 
-async fn reply(sock: &mut TcpStream, r: FileResp) -> anyhow::Result<()> {
+async fn reply(sock: &mut Conn, r: FileResp) -> anyhow::Result<()> {
     sock.write_all(&encode_frame(&r)?).await?;
     Ok(())
 }
@@ -22,7 +21,7 @@ fn sanitize(name: &str) -> String {
     if clean.trim().is_empty() { "file".into() } else { clean }
 }
 
-pub async fn handle(state: Arc<State>, mut sock: TcpStream, req: FileReq) -> anyhow::Result<()> {
+pub async fn handle(state: Arc<State>, mut sock: Conn, req: FileReq) -> anyhow::Result<()> {
     match req {
         FileReq::Upload { token, name, size } => {
             let Some(user) = state.auth_token(&token) else {

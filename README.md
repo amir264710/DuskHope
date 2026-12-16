@@ -26,6 +26,13 @@ The server runs one UDP socket per CPU core (`SO_REUSEPORT`).
 (build deps: ALSA, cmake, xkbcommon, wayland, GTK3 dev packages — e.g. Debian/Ubuntu `libasound2-dev cmake libxkbcommon-dev libwayland-dev libgtk-3-dev`, Fedora `alsa-lib-devel cmake libxkbcommon-devel wayland-devel gtk3-devel`, Arch `alsa-lib cmake libxkbcommon wayland gtk3`). Connect to `host:7878`.
 Push-to-talk: hold `` ` `` in the client window.
 
+## TLS
+
+Control and file connections run over TLS 1.2/1.3 (rustls); the per-session voice key is delivered inside it.
+
+* **Self-hosted default:** the server generates a self-signed certificate in `--tls-dir` (`/data/tls` in Docker) and logs its SHA-256 fingerprint. Clients pin it on first use and refuse the connection if it ever changes (`known_hosts` in the client config dir).
+* **Real certificate:** pass `--tls-cert fullchain.pem --tls-key privkey.pem` (e.g. Let's Encrypt). Clients then verify it against public CAs, no pinning needed.
+
 ## Design notes
 
 * Voice: Opus 48 kHz mono, 20 ms frames, 32 kbps VoIP mode with in-band FEC; VAD / PTT / open mic.
@@ -36,7 +43,7 @@ Push-to-talk: hold `` ` `` in the client window.
 ## Roadmap
 
 1. **Now:** voice, chat, file sharing, Windows client.
-2. Security: TLS (rustls) on the control plane (voice key is currently sent in clear over TCP), accounts/permissions.
+2. Security: accounts/permissions (TLS is done).
 3. Video (hardware H.264/AV1, simulcast through the same relay).
 4. Soundboard, music bot, 3D audio (HRTF).
 5. Global push-to-talk hotkeys, jitter-buffer adaptation, `recvmmsg`/io_uring server path.

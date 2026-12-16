@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crossbeam_channel::Receiver;
 use duskhope_client_core::{
-    ChannelId, Client, Event, FileInfo, MicMode, Transfer, UserId, UserInfo,
+    ChannelId, Client, Event, FileInfo, MicMode, TlsTrust, Transfer, UserId, UserInfo,
 };
 use eframe::egui::{self, Color32, RichText};
 
@@ -178,6 +178,13 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let voice = s.client.voice_connected();
                 ui.label(if voice { RichText::new("● voice").color(Color32::LIGHT_GREEN) } else { RichText::new("● voice…").color(Color32::YELLOW) });
+                let (txt, tip) = match &s.client.tls_trust {
+                    TlsTrust::CaVerified => ("🔒 verified".to_string(), "Certificate verified by a public CA".to_string()),
+                    TlsTrust::Pinned(fp) => ("🔒 pinned".to_string(), format!("Matches the certificate pinned on first use\nSHA-256 {fp}")),
+                    TlsTrust::NewlyPinned(fp) => ("🔒 new server".to_string(), format!("Self-signed server pinned on first use. Compare with the fingerprint your server printed.\nSHA-256 {fp}")),
+                    TlsTrust::Unknown => ("🔓 unknown".to_string(), String::new()),
+                };
+                ui.label(txt).on_hover_text(tip);
                 if let Some(r) = s.rtt_ms {
                     ui.label(format!("{r:.0} ms"));
                 }
