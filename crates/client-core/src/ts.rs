@@ -126,6 +126,8 @@ fn snapshot(st: &data::Connection) -> (Vec<ChannelNode>, Vec<UserInfo>) {
     let users = st
         .clients
         .values()
+        // Hide ServerQuery bots (e.g. the "serveradmin" query login): they are not people.
+        .filter(|c| !matches!(c.client_type, tsclientlib::ClientType::Query { .. }))
         .map(|c| UserInfo { id: c.id.0 as u32, name: c.name.clone(), channel: c.channel.0 as u32 })
         .collect();
     (channels, users)
