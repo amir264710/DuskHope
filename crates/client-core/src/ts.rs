@@ -43,6 +43,19 @@ pub fn identity_path() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("DuskHope").join("ts_identity.json")
 }
 
+/// The identity is a private key: owner-only permissions where the OS supports it.
+fn write_private(path: &PathBuf, data: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path) {
+            let _ = f.write_all(data);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = std::fs::write(path, data);
+}
+
 /// One identity per install: servers remember it (permissions, bans, "recognised" status).
 fn load_identity(path: &PathBuf) -> Identity {
     if let Some(id) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Identity>(&t).ok()) {
@@ -53,7 +66,7 @@ fn load_identity(path: &PathBuf) -> Identity {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(t) = serde_json::to_string(&id) {
-        let _ = std::fs::write(path, t);
+        write_private(path, t.as_bytes());
     }
     id
 }

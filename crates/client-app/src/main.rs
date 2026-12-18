@@ -166,7 +166,9 @@ impl App {
             disconnected: None,
             client,
         };
-        s.users.insert(s.me, UserInfo { id: s.me, name: f.nickname.trim().into(), channel: 0 });
+        // DuskHope's welcome omits our own entry; TeamSpeak's snapshot already has the real one.
+        let (me, nick) = (s.me, f.nickname.trim().to_string());
+        s.users.entry(me).or_insert(UserInfo { id: me, name: nick, channel: 0 });
         self.session = Some(s);
     }
 
