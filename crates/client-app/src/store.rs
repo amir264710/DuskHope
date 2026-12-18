@@ -2,7 +2,9 @@
 //! passwords go to the OS keychain (Keychain / Credential Manager / Secret Service),
 //! never to disk in clear text. All keychain calls happen off the UI thread.
 
-use std::{fs, path::PathBuf, sync::mpsc::Sender, thread};
+use std::{fs, path::PathBuf, sync::mpsc::Sender};
+#[cfg(not(target_os = "android"))]
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 

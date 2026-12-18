@@ -1,5 +1,6 @@
 //! Android entry point (NativeActivity): sets the data dir, asks for the microphone, starts the UI.
-use eframe::{egui_winit::winit::platform::android::{activity::AndroidApp, EventLoopBuilderExtAndroid}, NativeOptions};
+use eframe::NativeOptions;
+use winit::platform::android::{activity::AndroidApp, EventLoopBuilderExtAndroid};
 use jni::{objects::JObject, JavaVM};
 
 fn request_mic(app: &AndroidApp) {
