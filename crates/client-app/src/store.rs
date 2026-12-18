@@ -47,7 +47,7 @@ impl Profile {
 }
 
 fn path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("DuskHope").join("profiles.json")
+    duskhope_client_core::config_dir().join("profiles.json")
 }
 
 pub fn load() -> Vec<Profile> {
@@ -70,6 +70,7 @@ pub enum KeyMsg {
 }
 
 /// Fetch all saved passwords in the background.
+#[cfg(not(target_os = "android"))]
 pub fn load_passwords(ids: Vec<String>, tx: Sender<KeyMsg>) {
     thread::spawn(move || {
         for id in ids {
@@ -88,6 +89,7 @@ pub fn load_passwords(ids: Vec<String>, tx: Sender<KeyMsg>) {
 }
 
 /// Store (or clear, when empty) a password in the background.
+#[cfg(not(target_os = "android"))]
 pub fn set_password(id: String, password: String, tx: Sender<KeyMsg>) {
     thread::spawn(move || {
         let r = keyring::Entry::new(SERVICE, &id).and_then(|e| {
@@ -106,6 +108,7 @@ pub fn set_password(id: String, password: String, tx: Sender<KeyMsg>) {
     });
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn delete_password(id: String) {
     thread::spawn(move || {
         if let Ok(e) = keyring::Entry::new(SERVICE, &id) {
@@ -113,3 +116,12 @@ pub fn delete_password(id: String) {
         }
     });
 }
+
+// Android has no OS keychain backend wired up yet: saved connections keep name/address/nickname
+// but the password is not stored and must be typed each time.
+#[cfg(target_os = "android")]
+pub fn load_passwords(_ids: Vec<String>, _tx: Sender<KeyMsg>) {}
+#[cfg(target_os = "android")]
+pub fn set_password(_id: String, _password: String, _tx: Sender<KeyMsg>) {}
+#[cfg(target_os = "android")]
+pub fn delete_password(_id: String) {}

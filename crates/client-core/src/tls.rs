@@ -38,7 +38,7 @@ pub fn known_hosts_path() -> PathBuf {
     if let Some(p) = std::env::var_os("DUSKHOPE_KNOWN_HOSTS") {
         return PathBuf::from(p);
     }
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("DuskHope").join("known_hosts")
+    crate::config_dir().join("known_hosts")
 }
 
 #[derive(Debug)]

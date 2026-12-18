@@ -40,7 +40,7 @@ pub fn identity_path() -> PathBuf {
     if let Some(p) = std::env::var_os("DUSKHOPE_TS_IDENTITY") {
         return PathBuf::from(p);
     }
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("DuskHope").join("ts_identity.json")
+    crate::config_dir().join("ts_identity.json")
 }
 
 /// The identity is a private key: owner-only permissions where the OS supports it.

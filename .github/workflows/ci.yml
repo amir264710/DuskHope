@@ -29,3 +29,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p duskhope-protocol -p duskhope-server
       - run: docker build -t duskhope-server .
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Build APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
+          export CMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$CMAKE_TOOLCHAIN_FILE"
+          export ANDROID_ABI=arm64-v8a ANDROID_PLATFORM=android-26
+          cargo install cargo-apk --locked
+          cargo apk build --release -p duskhope-client-app --lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duskhope-client-Android
+          path: target/release/apk/*.apk
+          if-no-files-found: error

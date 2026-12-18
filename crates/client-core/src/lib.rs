@@ -693,3 +693,12 @@ async fn download(
     out.flush().await?;
     Ok(())
 }
+
+/// Per-user config directory. `DUSKHOPE_CONFIG_DIR` overrides it (set on Android, where `dirs` has none).
+pub fn config_dir() -> std::path::PathBuf {
+    std::env::var_os("DUSKHOPE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("DuskHope")
+}
