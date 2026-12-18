@@ -4,6 +4,7 @@
 mod audio;
 mod mixer;
 mod tls;
+mod ts;
 
 pub use tls::TlsTrust;
 
@@ -36,10 +37,24 @@ pub use duskhope_protocol::{ChannelId, ChannelInfo, FileId, FileInfo, UserId, Us
 
 use mixer::Mixer;
 
+/// A channel in display order; `depth` is its nesting level (TeamSpeak has sub-channels).
+#[derive(Debug, Clone)]
+pub struct ChannelNode {
+    pub id: ChannelId,
+    pub name: String,
+    pub depth: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerKind {
+    Dusk,
+    TeamSpeak,
+}
+
 #[derive(Debug, Clone)]
 pub struct Welcome {
     pub user: UserId,
-    pub channels: Vec<ChannelInfo>,
+    pub channels: Vec<ChannelNode>,
     pub users: Vec<UserInfo>,
     pub files: Vec<FileInfo>,
 }
@@ -56,6 +71,8 @@ pub struct Transfer {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// Full channel/user state (TeamSpeak sends these instead of incremental events).
+    Snapshot { channels: Vec<ChannelNode>, users: Vec<UserInfo> },
     UserJoined(UserInfo),
     UserLeft(UserId),
     UserMoved { user: UserId, channel: ChannelId },
@@ -93,19 +110,92 @@ struct Shared {
     stop: AtomicBool,
 }
 
-pub struct Client {
+struct DuskNet {
     rt: tokio::runtime::Runtime,
     ctrl: UnboundedSender<ClientMsg>,
-    shared: Arc<Shared>,
-    mixer: Arc<Mutex<Mixer>>,
     server: SocketAddr,
     connector: tokio_rustls::TlsConnector,
     server_name: rustls::pki_types::ServerName<'static>,
-    pub tls_trust: TlsTrust,
     file_token: [u8; 16],
+}
+
+enum Net {
+    Dusk(DuskNet),
+    Ts(UnboundedSender<ts::TsCmd>),
+}
+
+pub struct Client {
+    net: Net,
+    shared: Arc<Shared>,
+    mixer: Arc<Mutex<Mixer>>,
+    pub kind: ServerKind,
+    pub tls_trust: TlsTrust,
     pub welcome: Welcome,
     events: Receiver<Event>,
     audio_errors: Arc<Mutex<Vec<String>>>,
+}
+
+fn unsupported_transfer(tx: Sender<Transfer>, rx: Receiver<Transfer>, upload: bool) -> Receiver<Transfer> {
+    let _ = tx.send(Transfer {
+        name: String::new(),
+        upload,
+        done: 0,
+        total: 0,
+        finished: true,
+        error: Some("file sharing is not supported on TeamSpeak servers yet".into()),
+    });
+    rx
+}
+
+fn new_shared() -> Arc<Shared> {
+    Arc::new(Shared {
+        mode: AtomicU8::new(MicMode::Vad as u8),
+        ptt: AtomicBool::new(false),
+        muted: AtomicBool::new(false),
+        deafened: Arc::new(AtomicBool::new(false)),
+        level: AtomicU32::new(0),
+        vad_threshold: AtomicU32::new(0.015f32.to_bits()),
+        transmitting: AtomicBool::new(false),
+        udp_ok: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+    })
+}
+
+/// How encoded voice leaves the machine; the backend decides (encrypted UDP, TeamSpeak, …).
+struct VoiceSink {
+    send: Box<dyn FnMut(u64, &[u8]) + Send>,
+    keepalive: Option<Box<dyn FnMut(u64) + Send>>,
+    end_talk: Box<dyn FnMut() + Send>,
+}
+
+/// Start the encoder thread and open the audio devices (on their own thread, which owns
+/// the non-Send cpal streams, so a slow device or permission prompt never blocks the UI).
+fn start_voice(
+    shared: &Arc<Shared>,
+    mixer: &Arc<Mutex<Mixer>>,
+    sink: VoiceSink,
+) -> anyhow::Result<Arc<Mutex<Vec<String>>>> {
+    let (frame_tx, frame_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = crossbeam_channel::bounded(16);
+    {
+        let shared = shared.clone();
+        thread::Builder::new().name("voice-tx".into()).spawn(move || encode_loop(frame_rx, sink, shared))?;
+    }
+    let audio_errors = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (errs, mixer, shared) = (audio_errors.clone(), mixer.clone(), shared.clone());
+        thread::Builder::new().name("audio-init".into()).spawn(move || {
+            let _capture = audio::start_capture(frame_tx)
+                .map_err(|e| errs.lock().push(format!("microphone: {e}")))
+                .ok();
+            let _playback = audio::start_playback(mixer, shared.deafened.clone())
+                .map_err(|e| errs.lock().push(format!("speakers: {e}")))
+                .ok();
+            while !shared.stop.load(Ordering::Relaxed) {
+                thread::park_timeout(Duration::from_millis(250));
+            }
+        })?;
+    }
+    Ok(audio_errors)
 }
 
 fn rms(frame: &[f32]) -> f32 {
@@ -153,7 +243,12 @@ impl Client {
                 .context("login timed out")??;
             match msg {
                 ServerMsg::Welcome { user, voice_key, file_token, channels, users, files } => Ok((
-                    Welcome { user, channels, users, files },
+                    Welcome {
+                        user,
+                        channels: channels.into_iter().map(|c| ChannelNode { id: c.id, name: c.name, depth: 0 }).collect(),
+                        users,
+                        files,
+                    },
                     voice_key,
                     file_token,
                     rd,
@@ -212,17 +307,7 @@ impl Client {
         }
 
         // Voice plane.
-        let shared = Arc::new(Shared {
-            mode: AtomicU8::new(MicMode::Vad as u8),
-            ptt: AtomicBool::new(false),
-            muted: AtomicBool::new(false),
-            deafened: Arc::new(AtomicBool::new(false)),
-            level: AtomicU32::new(0),
-            vad_threshold: AtomicU32::new(0.015f32.to_bits()),
-            transmitting: AtomicBool::new(false),
-            udp_ok: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-        });
+        let shared = new_shared();
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let cipher = VoiceCipher::new(&voice_key);
 
@@ -248,44 +333,73 @@ impl Client {
             })?;
         }
 
-        // Encode/send thread.
-        let (frame_tx, frame_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = crossbeam_channel::bounded(16);
-        {
-            let (shared, user) = (shared.clone(), welcome.user);
-            thread::Builder::new().name("voice-tx".into()).spawn(move || {
-                encode_loop(frame_rx, udp, cipher, user, shared);
-            })?;
-        }
-
-        // Audio devices are opened on their own thread, which also owns the (non-Send)
-        // cpal streams. A slow device or a permission prompt can never block the UI.
-        let audio_errors = Arc::new(Mutex::new(Vec::new()));
-        {
-            let (errs, mixer, shared) = (audio_errors.clone(), mixer.clone(), shared.clone());
-            thread::Builder::new().name("audio-init".into()).spawn(move || {
-                let _capture = audio::start_capture(frame_tx)
-                    .map_err(|e| errs.lock().push(format!("microphone: {e}")))
-                    .ok();
-                let _playback = audio::start_playback(mixer, shared.deafened.clone())
-                    .map_err(|e| errs.lock().push(format!("speakers: {e}")))
-                    .ok();
-                while !shared.stop.load(Ordering::Relaxed) {
-                    thread::park_timeout(Duration::from_millis(250));
-                }
-            })?;
-        }
+        // Encode/send thread: seal each Opus frame and fire it over UDP.
+        let user = welcome.user;
+        let (c1, u1) = (cipher.clone(), udp.try_clone()?);
+        let mut pkt = Vec::with_capacity(MAX_PACKET);
+        let mut pkt2 = Vec::with_capacity(MAX_PACKET);
+        let sink = VoiceSink {
+            send: Box::new(move |seq, opus| {
+                c1.seal_c2s(user, seq, opus, &mut pkt);
+                let _ = u1.send(&pkt);
+            }),
+            // Keep-alive / UDP hole punching, also the initial hello.
+            keepalive: Some(Box::new(move |seq| {
+                cipher.seal_c2s(user, seq, &[], &mut pkt2);
+                let _ = udp.send(&pkt2);
+            })),
+            end_talk: Box::new(|| {}),
+        };
+        let audio_errors = start_voice(&shared, &mixer, sink)?;
 
         let tls_trust = trust.lock().clone();
         Ok(Self {
-            rt,
-            ctrl: ctrl_tx,
+            net: Net::Dusk(DuskNet { rt, ctrl: ctrl_tx, server, connector, server_name, file_token }),
+            kind: ServerKind::Dusk,
             shared,
             mixer,
-            server,
-            connector,
-            server_name,
             tls_trust,
-            file_token,
+            welcome,
+            events: ev_rx,
+            audio_errors,
+        })
+    }
+
+    /// Connect to a TeamSpeak 3 server as a regular TS3 client.
+    pub fn connect_teamspeak(
+        addr: &str,
+        nickname: &str,
+        password: &str,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<Event>();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let shared = new_shared();
+        let mixer = Arc::new(Mutex::new(Mixer::default()));
+        let params = ts::TsParams {
+            address: addr.to_string(),
+            nickname: nickname.to_string(),
+            password: password.to_string(),
+            identity_path: ts::identity_path(),
+        };
+        let (welcome, cmd_tx) = ts::start(params, mixer.clone(), shared.clone(), ev_tx, wake)?;
+        let (tx1, tx2) = (cmd_tx.clone(), cmd_tx.clone());
+        let sink = VoiceSink {
+            send: Box::new(move |_, opus| {
+                let _ = tx1.send(ts::TsCmd::Voice(opus.to_vec()));
+            }),
+            keepalive: None,
+            end_talk: Box::new(move || {
+                let _ = tx2.send(ts::TsCmd::VoiceEnd);
+            }),
+        };
+        let audio_errors = start_voice(&shared, &mixer, sink)?;
+        Ok(Self {
+            net: Net::Ts(cmd_tx),
+            kind: ServerKind::TeamSpeak,
+            shared,
+            mixer,
+            tls_trust: TlsTrust::Unknown,
             welcome,
             events: ev_rx,
             audio_errors,
@@ -302,11 +416,30 @@ impl Client {
     }
 
     pub fn join_channel(&self, channel: ChannelId) {
-        let _ = self.ctrl.send(ClientMsg::Join { channel });
+        match &self.net {
+            Net::Dusk(n) => {
+                let _ = n.ctrl.send(ClientMsg::Join { channel });
+            }
+            Net::Ts(tx) => {
+                let _ = tx.send(ts::TsCmd::Join(channel));
+            }
+        }
     }
 
     pub fn send_chat(&self, text: String) {
-        let _ = self.ctrl.send(ClientMsg::Chat { text });
+        match &self.net {
+            Net::Dusk(n) => {
+                let _ = n.ctrl.send(ClientMsg::Chat { text });
+            }
+            Net::Ts(tx) => {
+                let _ = tx.send(ts::TsCmd::Chat(text));
+            }
+        }
+    }
+
+    /// Whether this server supports file sharing (DuskHope does, TeamSpeak is not wired up yet).
+    pub fn supports_files(&self) -> bool {
+        self.kind == ServerKind::Dusk
     }
 
     pub fn set_mode(&self, m: MicMode) {
@@ -361,9 +494,10 @@ impl Client {
 
     pub fn upload_file(&self, path: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Transfer> {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let (server, token) = (self.server, self.file_token);
-        let (conn, sn) = (self.connector.clone(), self.server_name.clone());
-        self.rt.spawn(async move {
+        let Net::Dusk(n) = &self.net else { return unsupported_transfer(tx, rx, true) };
+        let (server, token) = (n.server, n.file_token);
+        let (conn, sn) = (n.connector.clone(), n.server_name.clone());
+        n.rt.spawn(async move {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let res = upload(server, (&conn, sn), token, &path, &name, &tx, &wake).await;
             let _ = tx.send(Transfer {
@@ -381,9 +515,10 @@ impl Client {
 
     pub fn download_file(&self, file: FileInfo, dest: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Transfer> {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let (server, token) = (self.server, self.file_token);
-        let (conn, sn) = (self.connector.clone(), self.server_name.clone());
-        self.rt.spawn(async move {
+        let Net::Dusk(n) = &self.net else { return unsupported_transfer(tx, rx, false) };
+        let (server, token) = (n.server, n.file_token);
+        let (conn, sn) = (n.connector.clone(), n.server_name.clone());
+        n.rt.spawn(async move {
             let res = download(server, (&conn, sn), token, &file, &dest, &tx, &wake).await;
             let _ = tx.send(Transfer {
                 name: file.name,
@@ -420,18 +555,22 @@ async fn read_msg<T: serde::de::DeserializeOwned>(rd: &mut (impl AsyncReadExt + 
     Ok(decode_body(&buf)?)
 }
 
-fn encode_loop(frames: Receiver<Vec<f32>>, udp: UdpSocket, cipher: VoiceCipher, user: UserId, sh: Arc<Shared>) {
-    let mut enc = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
-        .expect("opus encoder");
-    let _ = enc.set_bitrate(opus::Bitrate::Bits(32_000));
+fn encode_loop(frames: Receiver<Vec<f32>>, mut sink: VoiceSink, sh: Arc<Shared>) {
+    let mut enc = audiopus::coder::Encoder::new(
+        audiopus::SampleRate::Hz48000,
+        audiopus::Channels::Mono,
+        audiopus::Application::Voip,
+    )
+    .expect("opus encoder");
+    let _ = enc.set_bitrate(audiopus::Bitrate::BitsPerSecond(32_000));
     let _ = enc.set_inband_fec(true);
     let _ = enc.set_packet_loss_perc(8);
     let _ = enc.set_complexity(7);
 
     let mut seq: u64 = 0;
-    let mut pkt = Vec::with_capacity(MAX_PACKET);
     let mut opus_buf = [0u8; 400];
     let mut hangover = 0u32;
+    let mut was_transmitting = false;
     let mut last_keepalive = Instant::now() - Duration::from_secs(10);
 
     while !sh.stop.load(Ordering::Relaxed) {
@@ -465,21 +604,24 @@ fn encode_loop(frames: Receiver<Vec<f32>>, udp: UdpSocket, cipher: VoiceCipher, 
         if transmit {
             seq += 1;
             if let Ok(n) = enc.encode_float(&frame, &mut opus_buf) {
-                // DTX-style empty packets must not be mistaken for keep-alives.
+                // Single-byte packets are Opus DTX/silence markers; empty ones mean keep-alive.
                 if n > 1 {
-                    cipher.seal_c2s(user, seq, &opus_buf[..n], &mut pkt);
-                    let _ = udp.send(&pkt);
+                    (sink.send)(seq, &opus_buf[..n]);
                 }
             }
         } else if frame.len() == FRAME_SAMPLES {
             seq += 1; // silent tick keeps receivers able to tell loss from silence
         }
+        if was_transmitting && !transmit {
+            (sink.end_talk)();
+        }
+        was_transmitting = transmit;
 
-        // Keep-alive / UDP hole punching, also the initial hello.
         if !transmit && last_keepalive.elapsed() >= Duration::from_secs(2) {
-            seq += 1;
-            cipher.seal_c2s(user, seq, &[], &mut pkt);
-            let _ = udp.send(&pkt);
+            if let Some(k) = sink.keepalive.as_mut() {
+                seq += 1;
+                k(seq);
+            }
             last_keepalive = Instant::now();
         }
     }

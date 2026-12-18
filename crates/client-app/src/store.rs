@@ -8,8 +8,26 @@ use serde::{Deserialize, Serialize};
 
 const SERVICE: &str = "DuskHope";
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Dusk,
+    TeamSpeak,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Dusk => "DuskHope",
+            Kind::TeamSpeak => "TeamSpeak",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Profile {
+    #[serde(default)]
+    pub kind: Kind,
     pub name: String,
     pub address: String,
     pub nickname: String,
@@ -17,7 +35,11 @@ pub struct Profile {
 
 impl Profile {
     pub fn id(&self) -> String {
-        format!("{}|{}", self.address.trim(), self.nickname.trim())
+        let base = format!("{}|{}", self.address.trim(), self.nickname.trim());
+        match self.kind {
+            Kind::Dusk => base,
+            Kind::TeamSpeak => format!("ts:{base}"),
+        }
     }
     pub fn title(&self) -> &str {
         if self.name.trim().is_empty() { &self.address } else { &self.name }

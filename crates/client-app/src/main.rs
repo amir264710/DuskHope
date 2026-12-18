@@ -12,10 +12,10 @@ use std::{
 
 use crossbeam_channel::Receiver;
 use duskhope_client_core::{
-    ChannelId, Client, Event, FileInfo, MicMode, TlsTrust, Transfer, UserId, UserInfo,
+    ChannelId, ChannelNode, Client, Event, FileInfo, MicMode, ServerKind, TlsTrust, Transfer, UserId, UserInfo,
 };
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke};
-use store::{KeyMsg, Profile};
+use store::{Kind, KeyMsg, Profile};
 use theme::{ACCENT, CARD, CARD_HOVER, DANGER, GREEN, MUTED, PANEL};
 
 struct ChatLine {
@@ -29,6 +29,7 @@ struct Session {
     client: Client,
     me: UserId,
     title: String,
+    channels: Vec<ChannelNode>,
     users: HashMap<UserId, UserInfo>,
     chat: HashMap<ChannelId, Vec<ChatLine>>,
     files: Vec<FileInfo>,
@@ -52,6 +53,7 @@ impl Session {
 
 #[derive(Default, Clone)]
 struct Form {
+    kind: Kind,
     name: String,
     address: String,
     nickname: String,
@@ -100,6 +102,7 @@ impl App {
     fn select(&mut self, i: usize) {
         let p = self.profiles[i].clone();
         self.form = Form {
+            kind: p.kind,
             name: p.name.clone(),
             address: p.address.clone(),
             nickname: p.nickname.clone(),
@@ -121,8 +124,12 @@ impl App {
         let (tx, rx) = channel();
         let (c1, c2) = (ctx.clone(), ctx.clone());
         thread::spawn(move || {
-            let r = Client::connect(f.address.trim(), f.nickname.trim(), &f.password, move || c1.request_repaint())
-                .map_err(|e| format!("{e:#}"));
+            let wake = move || c1.request_repaint();
+            let r = match f.kind {
+                Kind::Dusk => Client::connect(f.address.trim(), f.nickname.trim(), &f.password, wake),
+                Kind::TeamSpeak => Client::connect_teamspeak(f.address.trim(), f.nickname.trim(), &f.password, wake),
+            }
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(r);
             c2.request_repaint();
         });
@@ -134,7 +141,7 @@ impl App {
         let f = self.form.clone();
         let w = client.welcome.clone();
         if f.save {
-            let p = Profile { name: f.name.trim().into(), address: f.address.trim().into(), nickname: f.nickname.trim().into() };
+            let p = Profile { kind: f.kind, name: f.name.trim().into(), address: f.address.trim().into(), nickname: f.nickname.trim().into() };
             let id = p.id();
             match self.profiles.iter().position(|q| q.id() == id) {
                 Some(i) => self.profiles[i] = p,
@@ -149,6 +156,7 @@ impl App {
         let mut s = Session {
             me: w.user,
             title,
+            channels: w.channels,
             users: w.users.into_iter().map(|u| (u.id, u)).collect(),
             files: w.files,
             chat: HashMap::new(),
@@ -225,7 +233,7 @@ impl App {
                     pnt.text(
                         egui::pos2(x, rect.top() + 40.0),
                         Align2::LEFT_CENTER,
-                        clip(&format!("{} · {}", p.nickname, p.address), 30),
+                        clip(&format!("{}{} · {}", if p.kind == Kind::TeamSpeak { "TS · " } else { "" }, p.nickname, p.address), 30),
                         FontId::proportional(12.0),
                         MUTED,
                     );
@@ -283,13 +291,21 @@ impl App {
                             None => "New connection".to_string(),
                         };
                         ui.label(RichText::new(heading).size(20.0).strong());
-                        ui.add_space(6.0);
+                        ui.add_space(2.0);
                         ui.add_enabled_ui(!busy, |ui| {
+                            ui.horizontal(|ui| {
+                                for k in [Kind::Dusk, Kind::TeamSpeak] {
+                                    if ui.selectable_label(self.form.kind == k, k.label()).clicked() {
+                                        self.form.kind = k;
+                                    }
+                                }
+                            });
+                            let ts = self.form.kind == Kind::TeamSpeak;
                             let mut enter = false;
                             enter |= field(ui, "Connection name", "optional", &mut self.form.name, false);
-                            enter |= field(ui, "Server address", "host:7878", &mut self.form.address, false);
+                            enter |= field(ui, "Server address", if ts { "host[:9987]" } else { "host:7878" }, &mut self.form.address, false);
                             enter |= field(ui, "Nickname", "how others see you", &mut self.form.nickname, false);
-                            enter |= field(ui, "Password", "if the server needs one", &mut self.form.password, true);
+                            enter |= field(ui, "Server password", "if the server needs one", &mut self.form.password, true);
                             ui.checkbox(&mut self.form.save, "Save this connection");
                             ui.add_space(4.0);
                             let ready = !self.form.address.trim().is_empty() && !self.form.nickname.trim().is_empty();
@@ -353,6 +369,7 @@ impl App {
                     TlsTrust::CaVerified => ("secure · verified", "Certificate verified by a public CA".to_string()),
                     TlsTrust::Pinned(fp) => ("secure · pinned", format!("Matches the certificate pinned on first use\nSHA-256 {fp}")),
                     TlsTrust::NewlyPinned(fp) => ("secure · new server", format!("Self-signed certificate pinned on first use. Compare with the fingerprint your server printed.\nSHA-256 {fp}")),
+                    TlsTrust::Unknown if s.client.kind == ServerKind::TeamSpeak => ("TeamSpeak · encrypted", "Connected with the TeamSpeak 3 protocol".to_string()),
                     TlsTrust::Unknown => ("not verified", String::new()),
                 };
                 ui.label(RichText::new(txt).size(12.0).color(GREEN)).on_hover_text(tip);
@@ -367,12 +384,12 @@ impl App {
 
             let list_h = ui.available_height() - 150.0;
             egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-                for ch in s.client.welcome.channels.iter() {
+                for ch in s.channels.iter() {
                     let here = ch.id == my_ch;
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
                     let fill = if here { ACCENT.gamma_multiply(0.30) } else if resp.hovered() { CARD_HOVER } else { Color32::TRANSPARENT };
                     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-                    ui.painter().text(rect.left_center() + egui::vec2(12.0, 0.0), Align2::LEFT_CENTER, format!("#  {}", ch.name), FontId::proportional(15.0), if here { theme::TEXT } else { MUTED });
+                    ui.painter().text(rect.left_center() + egui::vec2(12.0 + ch.depth as f32 * 14.0, 0.0), Align2::LEFT_CENTER, format!("#  {}", clip(&ch.name, 26)), FontId::proportional(15.0), if here { theme::TEXT } else { MUTED });
                     if resp.clicked() && !here {
                         join = Some(ch.id);
                     }
@@ -381,7 +398,7 @@ impl App {
                     for u in members {
                         let talking = if u.id == s.me { transmitting } else { speaking.contains(&u.id) };
                         ui.horizontal(|ui| {
-                            ui.add_space(18.0);
+                            ui.add_space(18.0 + ch.depth as f32 * 14.0);
                             theme::avatar(ui, &u.name, 24.0, talking);
                             let mut t = RichText::new(&u.name).size(14.0);
                             if u.id == s.me {
@@ -449,7 +466,7 @@ impl App {
         let mut attach = false;
         egui::Panel::bottom("input").frame(egui::Frame::new().fill(theme::BG).inner_margin(12.0)).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Attach").on_hover_text("Share a file in this channel").clicked() {
+                if s.client.supports_files() && ui.button("Attach").on_hover_text("Share a file in this channel").clicked() {
                     attach = true;
                 }
                 let r = ui.add(egui::TextEdit::singleline(&mut s.input).hint_text("Message…").desired_width(ui.available_width() - 76.0).margin(egui::vec2(10.0, 8.0)));
@@ -474,7 +491,7 @@ impl App {
 
         let mut download: Option<FileInfo> = None;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(16.0)).show_inside(ui, |ui| {
-            let ch_name = s.client.welcome.channels.iter().find(|c| c.id == my_ch).map_or("", |c| c.name.as_str()).to_string();
+            let ch_name = s.channels.iter().find(|c| c.id == my_ch).map_or("", |c| c.name.as_str()).to_string();
             ui.label(RichText::new(format!("#  {ch_name}")).size(18.0).strong());
             ui.add_space(2.0);
 
@@ -565,6 +582,29 @@ fn pump(s: &mut Session) {
     let events: Vec<Event> = s.client.poll_events().collect();
     for ev in events {
         match ev {
+            Event::Snapshot { channels, users } => {
+                let new: HashMap<UserId, UserInfo> = users.into_iter().map(|u| (u.id, u)).collect();
+                let mut notes = Vec::new();
+                for (id, u) in &new {
+                    match s.users.get(id) {
+                        None if *id != s.me => notes.push((u.channel, format!("{} connected", u.name))),
+                        Some(old) if old.channel != u.channel && *id != s.me => {
+                            notes.push((u.channel, format!("{} joined the channel", u.name)))
+                        }
+                        _ => {}
+                    }
+                }
+                for (id, u) in &s.users {
+                    if !new.contains_key(id) {
+                        notes.push((u.channel, format!("{} disconnected", u.name)));
+                    }
+                }
+                s.users = new;
+                s.channels = channels;
+                for (ch, text) in notes {
+                    s.system(ch, text);
+                }
+            }
             Event::UserJoined(u) => {
                 let ch = u.channel;
                 s.system(ch, format!("{} connected", u.name));

@@ -32,6 +32,15 @@ Set `DUSKHOPE_PASSWORD` (or `--password`) to require a password at login, e.g. i
 `environment: [DUSKHOPE_PASSWORD=your-secret]`. Clients save the password in the OS keychain
 (Keychain / Credential Manager / Secret Service), never in a plain file.
 
+## TeamSpeak servers
+
+The client can also join a **TeamSpeak 3** server: pick *TeamSpeak* on the connect screen and enter
+`host[:9987]`, a nickname and the server password if any. Channels (with sub-channels), users, channel chat
+and voice work; file sharing and DuskHope-only features are not available there. It uses the unofficial
+[`tsclientlib`](https://github.com/ReSpeak/tsclientlib) implementation, so a TeamSpeak update could break it.
+A TeamSpeak identity is created on first use and stored next to the saved connections
+(`ts_identity.json` in the config dir); servers that require a high identity security level may need it upgraded.
+
 ## TLS
 
 Control and file connections run over TLS 1.2/1.3 (rustls); the per-session voice key is delivered inside it.

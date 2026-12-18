@@ -19,7 +19,7 @@ const MAX_GAP: u64 = 5;
 const SPEAKING_HOLD: Duration = Duration::from_millis(200);
 
 struct Peer {
-    dec: opus::Decoder,
+    dec: audiopus::coder::Decoder,
     q: BTreeMap<u64, Vec<u8>>,
     next: Option<u64>,
     starve: u32,
@@ -33,7 +33,7 @@ struct Peer {
 impl Peer {
     fn new() -> Option<Self> {
         Some(Self {
-            dec: opus::Decoder::new(48_000, opus::Channels::Mono).ok()?,
+            dec: audiopus::coder::Decoder::new(audiopus::SampleRate::Hz48000, audiopus::Channels::Mono).ok()?,
             q: BTreeMap::new(),
             next: None,
             starve: 0,
@@ -42,6 +42,26 @@ impl Peer {
             pan: 0.0,
             gain: 1.0,
         })
+    }
+
+    /// Decode one packet (or conceal/recover when `pkt` is None / `fec`). Zero-pads short frames.
+    fn decode(&mut self, pkt: Option<&[u8]>, out: &mut [f32], fec: bool) -> bool {
+        let input = match pkt {
+            Some(p) => match audiopus::packet::Packet::try_from(p) {
+                Ok(p) => Some(p),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        let len = out.len();
+        let Ok(sig) = audiopus::MutSignals::try_from(&mut out[..]) else { return false };
+        match self.dec.decode_float(input, sig, fec) {
+            Ok(n) => {
+                out[n.min(len)..].fill(0.0);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn pull(&mut self, out: &mut [f32]) -> bool {
@@ -67,7 +87,7 @@ impl Peer {
         if let Some(pkt) = self.q.remove(&next) {
             self.next = Some(next + 1);
             self.starve = 0;
-            return self.dec.decode_float(&pkt, out, false).is_ok();
+            return self.decode(Some(&pkt), out, false);
         }
         if let Some((&k, _)) = self.q.first_key_value() {
             if k - next > MAX_GAP {
@@ -80,9 +100,9 @@ impl Peer {
             self.starve = 0;
             let ok = if k == next + 1 {
                 let pkt = self.q.get(&k).cloned().unwrap_or_default();
-                self.dec.decode_float(&pkt, out, true).is_ok()
+                self.decode(Some(&pkt), out, true)
             } else {
-                self.dec.decode_float(&[], out, false).is_ok()
+                self.decode(None, out, false)
             };
             return ok;
         }
