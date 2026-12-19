@@ -51,3 +51,31 @@ jobs:
           name: duskhope-client-Android
           path: target/release/apk/*.apk
           if-no-files-found: error
+  release:
+    # Rolling "latest" release: the newest build of every platform, on the repo's Releases page.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [client, android, server]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Package
+        run: |
+          mkdir out
+          cp art/duskhope-client-Windows/duskhope-client-app.exe out/DuskHope-windows-x64.exe
+          cp art/duskhope-client-Android/*.apk out/DuskHope-android-arm64.apk
+          chmod +x art/duskhope-client-Linux/duskhope-client-app art/duskhope-client-macOS/duskhope-client-app
+          tar -C art/duskhope-client-Linux -czf out/DuskHope-linux-x64.tar.gz duskhope-client-app
+          tar -C art/duskhope-client-macOS -czf out/DuskHope-macos-arm64.tar.gz duskhope-client-app
+          ls -l out
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create latest out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Latest build" \
+            --notes "Automatic build of commit ${GITHUB_SHA::7}. Windows x64 (.exe), Linux x64 and macOS Apple Silicon (.tar.gz, run ./duskhope-client-app), Android arm64 (.apk, sideload; signed with a CI test key)."

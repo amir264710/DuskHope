@@ -1,5 +1,7 @@
 # DuskHope
 
+**Downloads:** the newest build for every platform is on the [Releases page](../../releases/tag/latest).
+
 Low-latency voice (and later video) chat in Rust. Think TeamSpeak, built for performance.
 
 ## Layout
