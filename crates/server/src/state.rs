@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,6 +24,9 @@ pub struct Session {
     pub tx: UnboundedSender<ServerMsg>,
     /// UDP address, learned from the first authenticated voice packet.
     pub udp_addr: RwLock<Option<SocketAddr>>,
+    /// Set for browser sessions: voice then travels as WebTransport datagrams (QUIC already
+    /// encrypts and authenticates them), not as UDP packets.
+    pub web: OnceLock<wtransport::Connection>,
     /// Highest client packet seq seen (replay protection).
     pub last_seq: AtomicU64,
     /// Outgoing packet counter (AEAD nonce).
@@ -46,6 +49,8 @@ pub struct State {
     pub files_dir: PathBuf,
     pub max_file_bytes: u64,
     pub password: Option<String>,
+    /// A voice-port UDP socket, so web->UDP traffic leaves from the port NATs already know.
+    pub udp_tx: OnceLock<Arc<tokio::net::UdpSocket>>,
 }
 
 impl State {
@@ -64,6 +69,7 @@ impl State {
             files_dir,
             max_file_bytes,
             password,
+            udp_tx: OnceLock::new(),
         }
     }
 
@@ -79,6 +85,7 @@ impl State {
             file_token,
             tx,
             udp_addr: RwLock::new(None),
+            web: OnceLock::new(),
             last_seq: AtomicU64::new(0),
             out_seq: AtomicU64::new(0),
         });

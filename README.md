@@ -11,7 +11,8 @@ Low-latency voice (and later video) chat in Rust. Think TeamSpeak, built for per
 | `crates/protocol` | wire formats: control frames (postcard), AEAD-encrypted UDP voice packets |
 | `crates/server` | tokio server: SFU-style voice relay (no decode/mix), channels, chat, file transfer |
 | `crates/client-core` | UI-free engine: cpal audio, Opus, jitter buffer, stereo mixer (3D hook), networking |
-| `crates/client-app` | Windows + Linux egui desktop client |
+| `crates/client-app` | egui client: Windows, Linux, macOS, Android |
+| `web/` | Browser client (TypeScript PWA, WebTransport + WebCodecs Opus) |
 
 ## Run
 
@@ -21,12 +22,28 @@ Low-latency voice (and later video) chat in Rust. Think TeamSpeak, built for per
 docker compose up -d --build        # host networking, port 7878 tcp+udp
 ```
 
-Open TCP and UDP 7878 in the firewall. Without Docker: `cargo run --release -p duskhope-server` (Linux).
+Open TCP and UDP 7878 (and UDP 7879 for the web client) in the firewall. Without Docker: `cargo run --release -p duskhope-server` (Linux).
 The server runs one UDP socket per CPU core (`SO_REUSEPORT`).
 
 **Client (Windows and Linux):** download the artifact from CI, or `cargo run --release -p duskhope-client-app`
 (build deps: ALSA, cmake, xkbcommon, wayland, GTK3 dev packages — e.g. Debian/Ubuntu `libasound2-dev cmake libxkbcommon-dev libwayland-dev libgtk-3-dev`, Fedora `alsa-lib-devel cmake libxkbcommon-devel wayland-devel gtk3-devel`, Arch `alsa-lib cmake libxkbcommon wayland gtk3`). Connect to `host:7878`.
 Push-to-talk: hold `` ` `` in the client window.
+
+## Web client (PWA)
+
+`web/` is a small TypeScript app (about 14 KB of JS, no framework). Browsers cannot send raw UDP, so the server also
+listens for **WebTransport** (HTTP/3 over QUIC) on **UDP 7879**: control + chat run on one bidirectional stream (JSON frames) and
+voice runs as QUIC datagrams (unreliable and unordered, like the native UDP path, and encrypted by QUIC). Browser and
+native users share the same channels; the server bridges the two voice formats.
+
+* **Needs a CA-signed certificate** for the server's hostname: run with `--tls-cert/--tls-key` (e.g. Let's Encrypt) and open **UDP 7879**.
+  A self-signed certificate is rejected by browsers. For local testing launch Chrome with
+  `--ignore-certificate-errors-spki-list=<base64 sha256 of the cert's public key>`.
+* Host the built files (`web/dist`, or `DuskHope-web.zip` from the Releases page) on any HTTPS site. Restrict which pages may connect with `--web-origin https://chat.example.com`.
+* Browsers: Chrome/Edge and Firefox with WebTransport + WebCodecs audio. Safari's support is limited, so use the native apps there. The page shows a message when a feature is missing.
+* Not in the web client yet: file sharing, TeamSpeak servers, per-speaker pan. Passwords are never stored in the browser.
+* Disable with `--web-bind off`. Build and test: `cd web && npm ci && npm test && npm run build`.
+  A real-browser end-to-end test (two Chrome pages against a running server, with a fake microphone) is `npm run e2e` (see `web/e2e/browser.mjs`).
 
 ## Server password
 
